@@ -847,6 +847,9 @@
       <a class="nav-item" data-page="domain-verify" onclick="showPage('domain-verify', this)">
         <i class="fa-solid fa-globe"></i> Domain Verification
       </a>
+      <a class="nav-item" data-page="bsa" onclick="showPage('bsa', this)">
+        <i class="fa-solid fa-building-columns"></i> BSA
+      </a>
       <a class="nav-item" data-page="payslip-check" onclick="showPage('payslip-check', this)">
         <i class="fa-solid fa-file-invoice"></i> Payslip Check
       </a>
@@ -1501,6 +1504,34 @@
       <div id="ps-result" style="margin-top:16px; display:none; max-width:760px;"></div>
     </div>
 
+    <!-- ═══════════ PAGE: BSA (Bank Statement Analyser) ═══════════ -->
+    <div class="page" id="page-bsa">
+      <div class="page-header"><h2>Bank Statement Analyser</h2><p>Upload a bank statement PDF — get the full analysis as an Excel file</p></div>
+      <div style="max-width:760px;">
+          <div class="card">
+            <div class="card-title"><div class="icon"><i class="fa-solid fa-file-pdf"></i></div> Analyse Statement</div>
+            <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start;">
+              <div style="flex:2; min-width:240px;">
+                <label class="fl" style="display:block; margin-bottom:7px;">Bank Statement PDF <span style="color:#dc2626;">*</span> <small style="color:#94a3b8; font-weight:400;">(bank-downloaded, max 10 MB — no scans or AA PDFs)</small></label>
+                <input type="file" id="bsa-file" class="fi" accept=".pdf,application/pdf" style="width:100%;" />
+              </div>
+              <div style="flex:1; min-width:200px;">
+                <label class="fl" style="display:block; margin-bottom:7px;">PDF Password <small style="color:#94a3b8; font-weight:400;">(if protected)</small></label>
+                <input type="password" id="bsa-password" class="fi" autocomplete="off" style="width:100%;" />
+              </div>
+            </div>
+            <button class="btn btn-blue" id="bsa-btn" onclick="runBsa()" style="width:100%; margin-top:18px;">
+              <i class="fa-solid fa-magnifying-glass-chart btn-icon"></i> Analyse Statement
+            </button>
+          </div>
+          <div id="bsa-result" style="margin-top:16px; display:none;"></div>
+          <div class="card" style="margin-top:16px;">
+            <div class="card-title"><div class="icon"><i class="fa-solid fa-building-columns"></i></div> Supported Banks</div>
+            <div id="bsa-banks" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
+          </div>
+      </div>
+    </div>
+
     <!-- ═══════════ PAGE: Liveness Check ═══════════ -->
     <div class="page" id="page-liveness">
       <div class="page-header"><h2>Liveness Check</h2><p>Share this link with the customer to capture a live selfie with geo-tagged location</p></div>
@@ -1974,6 +2005,7 @@ function showPage(pageId, navEl) {
   if (pageId === 'analysis') initAnalysis();
   if (pageId === 'customer-behavior') initCustomerBehavior();
   if (pageId === 'map') initServiceableMap();
+  if (pageId === 'bsa') initBsa();
 }
 
 // ── Sanitization helper (prevent XSS in innerHTML) ──
@@ -4176,6 +4208,72 @@ function payslipProgress(container) {
     },
     stop: function() { clearInterval(timer); }
   };
+}
+
+// ── BSA (Bank Statement Analyser) ──
+const BSA_BANKS = [
+  'HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank', 'Kotak Mahindra Bank', 'IDFC FIRST Bank',
+  'Yes Bank', 'IndusInd Bank', 'Bank of Baroda', 'Punjab National Bank', 'Canara Bank', 'Union Bank of India',
+  'Bank of India', 'Indian Bank', 'Central Bank of India', 'Bank of Maharashtra', 'Indian Overseas Bank',
+  'UCO Bank', 'IDBI Bank', 'Federal Bank', 'Karnataka Bank', 'Karur Vysya Bank', 'South Indian Bank',
+  'City Union Bank', 'RBL Bank', 'DCB Bank', 'Bandhan Bank', 'AU Small Finance Bank', 'Equitas Small Finance Bank',
+  'Jana Small Finance Bank', 'ESAF Small Finance Bank', 'Standard Chartered', 'HSBC', 'DBS Bank', 'SBM Bank India',
+  'Saraswat Bank', 'TJSB Sahakari Bank', 'Airtel Payments Bank', 'Fino Payments Bank'
+];
+let bsaBlobUrl = null;
+
+function initBsa() {
+  const box = document.getElementById('bsa-banks');
+  if (box.childElementCount) return;
+  const chip = 'padding:5px 11px;border:1px solid #e2e8f0;border-radius:999px;background:#f8fafc;font-size:12.5px;color:#334155;white-space:nowrap;';
+  box.innerHTML = BSA_BANKS.map(function(b) {
+    return '<span style="' + chip + '">' + esc(b) + '</span>';
+  }).join('') + '<span style="' + chip + 'color:#64748b;font-weight:600;">+ more</span>';
+}
+
+// POST the statement; the server replies with the .xlsx itself on success, JSON {error} otherwise.
+async function runBsa() {
+  const file = document.getElementById('bsa-file').files[0];
+  const pwdEl = document.getElementById('bsa-password');
+  const btn = document.getElementById('bsa-btn');
+  const resultDiv = document.getElementById('bsa-result');
+  if (!file) { alert('Select a bank statement PDF.'); return; }
+
+  const origHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin btn-icon"></i> Analysing...';
+  resultDiv.style.display = '';
+  resultDiv.innerHTML = '<div style="padding:12px 14px;color:#64748b;font-size:13px;"><i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>Reading statement — this can take up to a minute for long statements...</div>';
+  if (bsaBlobUrl) { URL.revokeObjectURL(bsaBlobUrl); bsaBlobUrl = null; }
+
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('password', pwdEl.value);
+
+  try {
+    const res = await fetch('/api/bsa', { method: 'POST', headers: authHeaders(), body: fd });
+    const ct = res.headers.get('Content-Type') || '';
+    if (!res.ok || ct.indexOf('json') !== -1) {
+      let d = {};
+      try { d = await res.json(); } catch (e) {}
+      if (d.needs_password) pwdEl.focus();
+      resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;"><i class="fa-solid fa-circle-xmark"></i> ' + esc(d.error || ('Analysis failed (HTTP ' + res.status + ')')) + '</div>';
+      return;
+    }
+    const blob = await res.blob();
+    bsaBlobUrl = URL.createObjectURL(blob);
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(res.headers.get('Content-Disposition') || '');
+    const name = m ? decodeURIComponent(m[1]) : file.name.replace(/\.pdf$/i, '') + '_BSA.xlsx';
+    resultDiv.innerHTML = '<div style="padding:14px 16px;background:#f0fdf4;border:1px solid #bbf7d0;border-left:4px solid #16a34a;border-radius:10px;color:#065f46;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">' +
+      '<div style="flex:1;min-width:200px;"><div style="font-weight:800;font-size:15px;"><i class="fa-solid fa-circle-check"></i> Analysis ready</div>' +
+      '<div style="margin-top:4px;font-size:13px;word-break:break-all;">' + esc(name) + '</div></div>' +
+      '<a class="btn btn-green" href="' + bsaBlobUrl + '" download="' + esc(name) + '" style="text-decoration:none;"><i class="fa-solid fa-file-excel btn-icon"></i> Download Excel</a></div>';
+  } catch (e) {
+    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;"><i class="fa-solid fa-circle-xmark"></i> Connection error: ' + esc(e.message) + '</div>';
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+  }
 }
 
 // POST the payslip with ?stream=1 and read NDJSON: progress lines, then one result line.

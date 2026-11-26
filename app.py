@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Request, UploadFile, File, Form, Query
 from fastapi.concurrency import run_in_threadpool
 import logging
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from scoring import calculate_sanction
 from analyzer import analyze_transactions
 from payslip_check import check_payslip, PayslipPasswordError, NotPayslipError
+from bsa import analyze_statement as bsa_analyze, BsaError
 from database import (search_customer, list_products, process_uploaded_files,
                        save_bank_statement, search_bank_statements, get_bank_statement, delete_bank_statement,
                        calculate_behavior_score, init_db, verify_user, log_activity,
@@ -927,6 +928,38 @@ async def payslip_check(request: Request, file: UploadFile = File(...), password
 
     return StreamingResponse(events(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ─── BSA (Bank Statement Analyser) ───────────────────────────
+
+@app.post("/api/bsa")
+async def bsa_analyse(request: Request, file: UploadFile = File(...), password: str = Form("")):
+    """Analyse a bank statement PDF and return the Excel report.
+
+    Success replies with the .xlsx bytes (Content-Disposition attachment) so the
+    frontend can offer a download; failures reply with JSON {"error": ...}.
+    """
+    track(request, "BSA", f"file={file.filename}")
+    pdf_bytes = await file.read()
+    if b"%PDF" not in pdf_bytes[:1024]:
+        return JSONResponse(content={"error": "Upload the bank statement as a PDF."}, status_code=400)
+    if len(pdf_bytes) > 10 * 1024 * 1024:  # BSA API limit
+        return JSONResponse(content={"error": "PDF is larger than 10 MB."}, status_code=400)
+    try:
+        # the BSA API can take a while on long statements — keep it off the event loop
+        xlsx = await run_in_threadpool(bsa_analyze, pdf_bytes, password, file.filename or "statement.pdf")
+    except BsaError as e:
+        body = {"error": e.message}
+        if e.needs_password:
+            body["needs_password"] = True
+        return JSONResponse(content=body, status_code=e.status)
+    except Exception as e:
+        logger.exception("BSA analysis failed")
+        return JSONResponse(content={"error": f"BSA analysis failed: {e}"}, status_code=500)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(file.filename or "statement")[0]).strip("_") or "statement"
+    return Response(content=xlsx,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{stem}_BSA.xlsx"'})
 
 
 def _is_public_host(hostname: str) -> bool:
