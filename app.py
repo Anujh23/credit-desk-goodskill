@@ -20,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from scoring import calculate_sanction
 from analyzer import analyze_transactions
+from domain_rules import check_domain
 from payslip_check import check_payslip, PayslipPasswordError, NotPayslipError
 from bsa import analyze_statement as bsa_analyze, BsaError
 from database import (search_customer, list_products, process_uploaded_files,
@@ -807,9 +808,25 @@ async def verify_domain(request: Request):
     data = await request.json()
     email = (data.get("email") or "").strip()
     company = (data.get("company") or "").strip()
-    track(request, "VERIFY_DOMAIN", f"email={email or '-'} company={company or '-'}")
     if not email or "@" not in email:
+        track(request, "VERIFY_DOMAIN", f"email={email or '-'} company={company or '-'}")
         return JSONResponse(content={"error": "Enter a valid work email address."}, status_code=400)
+
+    # Local rules first (generic / disposable provider, staffing company).
+    # A reject skips Harbor, so it costs nothing.
+    local = check_domain(email, company)
+    rule = f" rule={local['level']}:{local['rule']}" if local else ""
+    track(request, "VERIFY_DOMAIN", f"email={email} company={company or '-'}{rule}")
+    if local and local["level"] == "reject":
+        return JSONResponse(content={
+            "verdict": "REJECT",
+            "email": email,
+            "company": company,
+            "domain": email.rsplit("@", 1)[1].strip().lower(),
+            "local_check": local,
+            "harbor_called": False,
+        })
+
     if not HARBOR_API_KEY:
         return JSONResponse(content={"error": "Harbor API key not configured on server."}, status_code=500)
     body = {"email": email}
@@ -825,7 +842,10 @@ async def verify_domain(request: Request):
             },
             timeout=90,  # render free tier can cold-start slowly
         )
-        return JSONResponse(content=resp.json(), status_code=resp.status_code)
+        result = resp.json()
+        if local and resp.ok and isinstance(result, dict):
+            result["local_check"] = local  # "review" warning, shown on top of Harbor's verdict
+        return JSONResponse(content=result, status_code=resp.status_code)
     except requests.exceptions.ConnectionError:
         return JSONResponse(content={"error": "Cannot connect to domain verification service."}, status_code=503)
     except Exception as e:
