@@ -1,10 +1,8 @@
-"""BSA (Bank Statement Analyser) — sends a statement PDF to the Manka BSA API
+"""BSA (Bank Statement Analyser) — sends a statement PDF to the MCC BSA API
 and returns the Excel report the API generates (format=xlsx)."""
 import os
 
 import requests
-
-DEFAULT_BSA_API_URL = "https://api.mankacommerceandconsultancy.co.in/v1/bsa/analyze"
 
 
 class BsaError(Exception):
@@ -18,10 +16,10 @@ class BsaError(Exception):
 def analyze_statement(pdf_bytes: bytes, password: str, filename: str) -> bytes:
     """Return the Excel report from the BSA API, or raise BsaError."""
     # read at call time — app.py runs load_dotenv() after its imports
-    url = os.getenv("BSA_API_URL", DEFAULT_BSA_API_URL).strip()
+    url = os.getenv("BSA_API_URL", "").strip()
     key = os.getenv("BSA_API_KEY", "").strip()
-    if not key:
-        raise BsaError(500, "BSA API key not configured on server.")
+    if not key or not url:
+        raise BsaError(500, "BSA API not configured on server.")
     form = {"format": "xlsx"}
     if password:
         form["password"] = password

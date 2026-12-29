@@ -1,11 +1,9 @@
 from fastapi import FastAPI, Request, UploadFile, File, Form, Query
 from fastapi.concurrency import run_in_threadpool
 import logging
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse, Response
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-import asyncio
-import json
 import requests
 import re
 import uuid
@@ -21,7 +19,7 @@ from dotenv import load_dotenv
 from scoring import calculate_sanction
 from analyzer import analyze_transactions
 from domain_rules import check_domain
-from payslip_check import check_payslip, PayslipPasswordError, NotPayslipError
+from payslip_check import check_payslip, PayslipError
 from bsa import analyze_statement as bsa_analyze, BsaError
 from database import (search_customer, list_products, process_uploaded_files,
                        save_bank_statement, search_bank_statements, get_bank_statement, delete_bank_statement,
@@ -811,18 +809,29 @@ async def verify_employment(request: Request):
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
 
-# ─── Domain / Work-Email Verification (Harbor B2B) ───────────
+# ─── Domain / Work-Email Verification (MCC API) ─────────────
 
-HARBOR_API_KEY = os.getenv("HARBOR_API_KEY", "").strip()
-HARBOR_VERIFY_EMAIL_URL = os.getenv(
-    "HARBOR_VERIFY_EMAIL_URL",
-    "https://harbor-efbv.onrender.com/api/b2b/verify-email",
-).strip()
+DOMAIN_API_KEY = os.getenv("DOMAIN_API_KEY", "").strip()
+DOMAIN_API_URL = os.getenv("DOMAIN_API_URL", "").strip()
+DOMAIN_RESULT_FIELDS = ("verdict", "domain", "checks")  # without these the result card would be wrong
+
+
+def _domain_age_days(registered) -> int | None:
+    """Days since the registration date (YYYY-MM-DD), None if it isn't known."""
+    try:
+        return (datetime.now(timezone.utc).date() - datetime.strptime(str(registered)[:10], "%Y-%m-%d").date()).days
+    except ValueError:
+        return None
+
+
+# Shown to the credit team instead of provider / key details; the real cause goes to the server log
+DOMAIN_NOT_LISTED = "API not listed."
+DOMAIN_UNAVAILABLE = "Domain verification is not available right now. Please try again later."
 
 
 @app.post("/api/verify-domain")
 async def verify_domain(request: Request):
-    """Verify a work email's domain against a company name via Harbor B2B API.
+    """Verify a work email's domain against a company name via the MCC API.
 
     Confirms whether an applicant's work email genuinely belongs to their
     claimed employer (domain match + MX + domain age) — an employer-authenticity
@@ -836,7 +845,7 @@ async def verify_domain(request: Request):
         return JSONResponse(content={"error": "Enter a valid work email address."}, status_code=400)
 
     # Local rules first (generic / disposable provider, staffing company).
-    # A reject skips Harbor, so it costs nothing.
+    # A reject skips the paid API, so it costs nothing.
     local = check_domain(email, company)
     rule = f" rule={local['level']}:{local['rule']}" if local else ""
     track(request, "VERIFY_DOMAIN", f"email={email} company={company or '-'}{rule}")
@@ -847,95 +856,60 @@ async def verify_domain(request: Request):
             "company": company,
             "domain": email.rsplit("@", 1)[1].strip().lower(),
             "local_check": local,
-            "harbor_called": False,
+            "api_called": False,
         })
 
-    if not HARBOR_API_KEY:
-        return JSONResponse(content={"error": "Harbor API key not configured on server."}, status_code=500)
+    if not DOMAIN_API_KEY or not DOMAIN_API_URL:
+        logger.error("Domain verification: DOMAIN_API_URL or DOMAIN_API_KEY is not set")
+        return JSONResponse(content={"error": DOMAIN_NOT_LISTED}, status_code=503)
     body = {"email": email}
     if company:
         body["company"] = company
     try:
         resp = requests.post(
-            HARBOR_VERIFY_EMAIL_URL,
+            DOMAIN_API_URL,
             json=body,
             headers={
-                "x-api-key": HARBOR_API_KEY,
+                "Authorization": f"Bearer {DOMAIN_API_KEY}",
                 "Content-Type": "application/json",
             },
-            timeout=90,  # render free tier can cold-start slowly
+            timeout=90,
         )
         result = resp.json()
-        if local and resp.ok and isinstance(result, dict):
-            result["local_check"] = local  # "review" warning, shown on top of Harbor's verdict
-        return JSONResponse(content=result, status_code=resp.status_code)
-    except requests.exceptions.ConnectionError:
-        return JSONResponse(content={"error": "Cannot connect to domain verification service."}, status_code=503)
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+        if not resp.ok or not isinstance(result, dict) or result.get("error") or result.get("success") is False:
+            # Never pass the provider's status on: a 401 for our key would log the user out in the UI
+            logger.error("Domain verification: provider returned HTTP %s: %s", resp.status_code, resp.text[:300])
+            return JSONResponse(content={"error": DOMAIN_UNAVAILABLE}, status_code=502)
+        missing = [f for f in DOMAIN_RESULT_FIELDS if not result.get(f)]
+        if missing:
+            logger.error("Domain verification: reply is missing %s, got fields %s", missing, sorted(result))
+            return JSONResponse(content={"error": DOMAIN_UNAVAILABLE}, status_code=502)
+        result["age_days"] = _domain_age_days(result.get("domain_registered"))  # drives the under-1-year rule
+        if local:
+            result["local_check"] = local  # "review" warning, shown on top of the API verdict
+        return JSONResponse(content=result)
+    except Exception:
+        logger.exception("Domain verification failed")
+        return JSONResponse(content={"error": DOMAIN_UNAVAILABLE}, status_code=503)
 
 
-# ─── Payslip Check (PDF forensics + Gemini verdict) ──────────
-
-def _run_payslip_check(pdf_bytes: bytes, password: str, filename: str, progress=None) -> tuple[int, dict]:
-    """Run the check and map its errors to (HTTP status, body)."""
-    try:
-        return 200, check_payslip(pdf_bytes, password, filename, progress)
-    except PayslipPasswordError:
-        return 400, {"error": "This payslip is password protected — enter the password (often the employee's PAN or date of birth).", "needs_password": True}
-    except NotPayslipError as e:
-        return 422, {"error": f"This is not a payslip. {e.reason} Upload the applicant's monthly salary slip.",
-                     "not_payslip": True, "document_type": e.doc_type}
-    except Exception as e:
-        return 500, {"error": f"Could not read this PDF: {e}"}
-
+# ─── Payslip Check (MCC API) ─────────────────────────────────
 
 @app.post("/api/payslip-check")
-async def payslip_check(request: Request, file: UploadFile = File(...), password: str = Form(""),
-                        stream: bool = Query(False)):
-    """Check an uploaded payslip PDF for tampering.
-
-    Reads file metadata and edit traces locally, then asks Gemini for a
-    GENUINE / NEEDS_REVIEW / PROBABLY_FAKE / FAKE verdict. See payslip_check.py
-    for what is (and isn't) sent to Google.
-
-    With ?stream=1 the response is NDJSON: a {"type": "progress"} line as each
-    stage starts (for the progress bar), then one {"type": "result"} line.
-    """
+async def payslip_check(request: Request, file: UploadFile = File(...), password: str = Form("")):
+    """Check an uploaded payslip PDF for tampering via the MCC payslip API."""
     track(request, "PAYSLIP_CHECK", f"file={file.filename}")
     pdf_bytes = await file.read()
     if b"%PDF" not in pdf_bytes[:1024]:
         return JSONResponse(content={"error": "Upload the payslip as a PDF."}, status_code=400)
     if len(pdf_bytes) > 20 * 1024 * 1024:
         return JSONResponse(content={"error": "PDF is larger than 20 MB."}, status_code=400)
-    filename = file.filename or ""
-
-    if not stream:
-        # Gemini can take 30-60s — run off the event loop so other users aren't blocked
-        status, body = await run_in_threadpool(_run_payslip_check, pdf_bytes, password, filename)
-        return JSONResponse(content=body, status_code=status)
-
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue()
-
-    def progress(pct, upto, label):  # called from the worker thread
-        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "pct": pct, "upto": upto, "label": label})
-
-    async def run():
-        status, body = await run_in_threadpool(_run_payslip_check, pdf_bytes, password, filename, progress)
-        await queue.put({"type": "result", "status": status, "data": body})
-
-    async def events():
-        task = asyncio.create_task(run())
-        while True:
-            item = await queue.get()
-            yield json.dumps(item) + "\n"
-            if item["type"] == "result":
-                break
-        await task
-
-    return StreamingResponse(events(), media_type="application/x-ndjson",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    try:
+        # keep the slow API call off the event loop so other users aren't blocked
+        return await run_in_threadpool(check_payslip, pdf_bytes, password, file.filename or "payslip.pdf")
+    except PayslipError as e:
+        return JSONResponse(content={"error": e.message, "needs_password": e.code == "password_required",
+                                     "not_payslip": e.code == "not_payslip"}, status_code=e.status)
 
 
 # ─── BSA (Bank Statement Analyser) ───────────────────────────

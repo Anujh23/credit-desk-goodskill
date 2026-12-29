@@ -8,7 +8,8 @@ credit_desk/
 ├── app.py               ← FastAPI backend (all routes)
 ├── database.py           ← PostgreSQL database operations
 ├── scoring.py            ← Credit scoring engine
-├── payslip_check.py      ← Payslip PDF fraud check (forensics + Gemini)
+├── payslip_check.py      ← Payslip Check (MCC API)
+├── bsa.py                ← Bank Statement Analyser (MCC API)
 ├── requirements.txt      ← Python dependencies
 ├── .env                  ← Environment variables
 ├── test.py               ← AA API test script
@@ -30,13 +31,13 @@ AA_agf_username=<your_finsense_username>
 AA_agf_password=<your_finsense_password>
 DATABASE_URL=<your_postgresql_url>
 
-# Payslip Check (optional — without a key the verdict comes from file checks only)
-GEMINI_API_KEY=<from aistudio.google.com>
-# GEMINI_MODELS=a,b,c                        # optional — models tried in order when one is busy (default: gemini-3.5-flash-lite,
-                                             # gemini-3.1-flash-lite, gemini-2.5-flash)
-GEMINI_SEND_PDF=0                            # 0 = Gemini gets only the salary lines, names/IDs removed (free tier OK).
-                                             # 1 = Gemini gets the whole PDF (adds a visual check). Set to 1 ONLY
-                                             # after enabling billing — the free tier forbids personal data.
+# MCC API: no defaults in the code, so set all six on Render too
+BSA_API_URL=<MCC address ending /v1/bsa/analyze>
+BSA_API_KEY=<MCC key>
+DOMAIN_API_URL=<MCC address ending /v1/domain/check>
+DOMAIN_API_KEY=<MCC key>
+PAYSLIP_API_URL=<MCC address ending /v1/payslip/check>
+PAYSLIP_API_KEY=<MCC key>
 ```
 
 ### 3. Start the server
@@ -57,7 +58,9 @@ http://localhost:5000/docs
 ## Key Features
 
 - **Loan Calculator** — Compute interest, GST, processing fees, and total repayment
-- **Payslip Check** — Upload a payslip PDF (one or several months); first confirms it really is a payslip (bank statements, Form 16, offer letters, salary certificates, invoices are rejected), then checks metadata, editing tools, edit dates, overlays and fonts, finds the UAN (must be 12 digits) and PF number, then gives a GENUINE / NEEDS_REVIEW / PROBABLY_FAKE / FAKE verdict (unlocked or re-saved payslips with clean figures get NEEDS_REVIEW — medium risk — because the original file details are gone). It also re-checks gross/deductions/net pay, net pay in words and Indian payroll rules — Labour Codes 50% wage rule, HRA 40–50% of basic, PF 12% with the ₹15,000 → ₹25,000 ceiling (17 Sep 2026), ESI ₹21,000 / 0.75%, PT ≤ ₹2,500/yr, TDS mandatory above ₹12.75 lakh/yr, and (credit policy) PF required on gross above ₹1 lakh/month; attendance — paid / total / LOP days must be printed, fit the month, and LOP must reduce pay. Salary lines are sent with names/IDs removed (full PDF only with `GEMINI_SEND_PDF=1`). Rules live as constants at the top of `payslip_check.py`
+- **Domain Verification** — Checks a work email's domain against the company (MCC API). Free and disposable emails are rejected before the paid call; staffing firms and watch-list employers show a warning; a domain under 1 year old is always High Risk
+- **Payslip Check** — Sends the payslip PDF to the MCC API and shows Genuine / Needs Review / Probably Fake / Fake with the checks, UAN / PF number and salary figures. Never shown as Genuine if the salary figures could not be read
+- **BSA** — Bank statement PDF (bank-downloaded, max 10 MB) to an Excel report, via the MCC API
 - **Account Aggregator Integration** — Fetch encrypted bank statements via Finsense AA API (consent flow, FI request, data parsing)
 - **Credit Scoring** — Weighted scoring model with income-bracket-based thresholds (CIBIL, EMI count, bounce count, residence type, etc.)
 - **Customer Insights** — Search loan history across multiple products by PAN, name, or mobile; calculate behavior scores from disbursement & collection data

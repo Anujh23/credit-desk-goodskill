@@ -1465,7 +1465,7 @@
 
     <!-- ═══════════ PAGE: Payslip Check ═══════════ -->
     <div class="page" id="page-payslip-check">
-      <div class="page-header"><h2>Payslip Check</h2><p>Upload a salary slip PDF — checks metadata and edit traces, and gives an AI verdict on whether it's genuine</p></div>
+      <div class="page-header"><h2>Payslip Check</h2><p>Upload a salary slip PDF — checks the file for edits and the salary figures, and says whether it looks genuine</p></div>
       <div class="card" style="max-width:760px;">
         <div class="card-title"><div class="icon"><i class="fa-solid fa-file-invoice"></i></div> Check Payslip</div>
         <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start;">
@@ -4023,9 +4023,9 @@ async function verifyDomain() {
       return;
     }
 
-    // Credit Desk's own rules (domain_rules.py) run before Harbor.
-    // reject = generic / disposable provider or staffing company: Harbor was not called.
-    // review = warning shown on top of Harbor's verdict.
+    // Credit Desk's own rules (domain_rules.py) run before the paid API.
+    // reject = generic / disposable email provider: the API was not called.
+    // review = warning shown on top of the API verdict.
     const lc = d.local_check || null;
     if (lc && lc.level === 'reject') {
       let h = '<div style="padding:16px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;max-width:560px;box-sizing:border-box;">';
@@ -4040,13 +4040,13 @@ async function verifyDomain() {
       resultDiv.innerHTML = h;
       return;
     }
-    // Harbor says personal provider but our lists missed it: treat it the same as a review hit
+    // The API says it isn't a company email but our lists missed it: treat it the same as a review hit
     const warn = (lc && lc.level === 'review') ? lc
-               : (d.is_free ? { title: 'Personal email provider', reason: 'Harbor lists this domain as a personal email provider, not a company email. Ask for the official work email.' } : null);
+               : (d.email_type && d.email_type !== 'company' ? { title: 'Not a company email', reason: 'This is listed as a ' + d.email_type + ' email, not a company email. Ask for the official work email.' } : null);
 
     // A domain younger than 1 year is a hard red flag — it OVERRIDES the API verdict.
     // A brand-new domain that matches a company name is exactly what a fake employer looks like.
-    const ageDays = (d.domain_info && typeof d.domain_info.age_days === 'number') ? d.domain_info.age_days : null;
+    const ageDays = typeof d.age_days === 'number' ? d.age_days : null;
     const newDomain = ageDays !== null && ageDays < 365;
 
     // Verdict theming
@@ -4079,15 +4079,15 @@ async function verifyDomain() {
     html += '<div style="font-weight:800;color:' + theme.fg + ';font-size:16px;"><i class="fa-solid ' + theme.ic + '"></i> ' + theme.label + '</div>';
 
     // reason — suppressed when the new-domain override fires (API reason would wrongly say "well established")
-    if (d.reason && !newDomain) html += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + d.reason + '</div>';
+    if (d.reason && !newDomain) html += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + esc(d.reason) + '</div>';
 
     // RED FLAG banner: newly registered domain (< 1 year old) — this drove the High Risk verdict above
     if (newDomain) {
-      const ageTxt = ageDays < 31 ? (ageDays + ' day' + (ageDays === 1 ? '' : 's')) : (d.domain_info.age_readable || (ageDays + ' days'));
+      const ageTxt = ageDays < 31 ? (ageDays + ' day' + (ageDays === 1 ? '' : 's')) : (d.domain_age || (ageDays + ' days'));
       html += '<div style="margin-top:12px;padding:11px 13px;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:8px;color:#991b1b;font-size:13px;font-weight:600;line-height:1.5;"><i class="fa-solid fa-flag" style="margin-right:6px;"></i>RED FLAG: domain is only ' + ageTxt + ' old (less than 1 year). Even though it matches the company name, a newly registered domain is a common sign of a shell or fake employer — verify carefully.</div>';
     }
 
-    // Warning from our own lists (or Harbor's is_free) — explains the Needs Review verdict above
+    // Warning from our own lists (or the API's email_type) — explains the Needs Review verdict above
     if (warn) {
       html += '<div style="margin-top:12px;padding:11px 13px;background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;border-radius:8px;color:#92400e;font-size:13px;font-weight:600;line-height:1.5;"><i class="fa-solid fa-circle-exclamation" style="margin-right:6px;"></i>' + esc(warn.reason) + '</div>';
     }
@@ -4108,23 +4108,15 @@ async function verifyDomain() {
     // Signal chips
     html += section('Signals');
     html += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">';
-    html += chip(d.format_valid ? 'Format valid' : 'Invalid format', d.format_valid ? 'good' : 'bad');
-    html += chip(d.has_mx ? 'Domain receives mail' : 'No mail server (MX)', d.has_mx ? 'good' : 'bad');
-    html += chip(d.is_free ? 'Personal email provider' : 'Custom company domain', d.is_free ? 'warn' : 'good');
-    html += chip(d.is_disposable ? 'Disposable / temp mail' : 'Not disposable', d.is_disposable ? 'bad' : 'good');
+    d.checks.forEach(function(k) { html += chip(esc(k.label), k.ok ? 'good' : 'bad'); });
     html += '</div>';
 
     // Domain info
-    const di = d.domain_info || {};
-    if (di && (di.registrar || di.created || di.age_readable)) {
-      html += section('Domain Info');
-      html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
-      html += row('Registrar', di.registrar);
-      html += row('Created', di.created ? (di.created + (di.age_readable ? ' · ' + di.age_readable + ' old' : '')) : null);
-      html += row('Expires', di.expires);
-      html += row('Last updated', di.updated);
-      html += '</table>';
-    }
+    html += section('Domain Info');
+    html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
+    html += row('Registrar', d.registrar ? esc(d.registrar) : null);
+    html += row('Registered', d.domain_registered ? esc(d.domain_registered) + (d.domain_age ? ' · ' + esc(d.domain_age) + ' old' : '') : null);
+    html += '</table>';
 
     html += '</div>';
 
@@ -4159,7 +4151,7 @@ async function verifyDomain() {
       '</div>';
     if (d.domain) loadSitePreview('https://' + d.domain);
   } catch(e) {
-    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Error: ' + e.message + '</div>';
+    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Domain verification is not available right now. Please try again later.</div>';
   } finally {
     btn.disabled = false;
     btn.innerHTML = '<i class="fa-solid fa-magnifying-glass btn-icon"></i> Verify';
@@ -4170,40 +4162,6 @@ async function verifyDomain() {
   const el = document.getElementById(id);
   if (el) el.addEventListener('keydown', function(e) { if (e.key === 'Enter') verifyDomain(); });
 });
-
-// ════════════ Payslip Check ════════════
-// Progress bar driven by the server's stage updates. While a slow stage (the AI calls) runs,
-// the bar creeps towards that stage's ceiling — never past it — so it doesn't look frozen.
-function payslipProgress(container) {
-  container.innerHTML =
-    '<div style="padding:14px 16px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;">' +
-      '<div style="display:flex;justify-content:space-between;gap:12px;font-size:13px;color:#334155;margin-bottom:8px;">' +
-        '<span id="ps-stage" style="font-weight:600;"><i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>Uploading…</span>' +
-        '<span style="color:#64748b;white-space:nowrap;"><b id="ps-pct" style="color:#1e293b;">0%</b> · <span id="ps-time">0s</span></span>' +
-      '</div>' +
-      '<div style="height:10px;background:#e2e8f0;border-radius:999px;overflow:hidden;">' +
-        '<div id="ps-bar" style="height:100%;width:0;background:linear-gradient(90deg,#60a5fa,#2563eb);border-radius:999px;transition:width .25s ease;"></div>' +
-      '</div>' +
-    '</div>';
-  const bar = document.getElementById('ps-bar'), pct = document.getElementById('ps-pct');
-  const stage = document.getElementById('ps-stage'), time = document.getElementById('ps-time');
-  const t0 = Date.now();
-  let shown = 0, ceiling = 4;
-  const timer = setInterval(function() {
-    if (shown < ceiling - 0.5) shown += (ceiling - 0.5 - shown) * 0.03;
-    bar.style.width = shown + '%';
-    pct.textContent = Math.floor(shown) + '%';
-    time.textContent = Math.round((Date.now() - t0) / 1000) + 's';
-  }, 200);
-  return {
-    update: function(p) {
-      shown = Math.max(shown, p.pct);
-      ceiling = Math.max(p.upto, p.pct);
-      stage.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>' + esc(p.label);
-    },
-    stop: function() { clearInterval(timer); }
-  };
-}
 
 // ── BSA (Bank Statement Analyser) ──
 const BSA_BANKS = [
@@ -4271,33 +4229,7 @@ async function runBsa() {
   }
 }
 
-// POST the payslip with ?stream=1 and read NDJSON: progress lines, then one result line.
-// Upfront rejections (not a PDF, too big, 401) still come back as plain JSON.
-async function streamPayslipCheck(fd, onProgress) {
-  const res = await fetch('/api/payslip-check?stream=1', { method: 'POST', headers: authHeaders(), body: fd });
-  if (!res.body || (res.headers.get('Content-Type') || '').indexOf('ndjson') === -1) {
-    return { status: res.status, data: await res.json() };
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      if (msg.type === 'progress') onProgress(msg);
-      else if (msg.type === 'result') return { status: msg.status, data: msg.data };
-    }
-  }
-  throw new Error('Connection closed before the check finished — please try again.');
-}
-
+// ════════════ Payslip Check ════════════
 async function checkPayslip() {
   const file = document.getElementById('ps-file').files[0];
   const pwdEl = document.getElementById('ps-password');
@@ -4308,23 +4240,20 @@ async function checkPayslip() {
   btn.disabled = true;
   btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin btn-icon"></i> Checking...';
   resultDiv.style.display = '';
-  const prog = payslipProgress(resultDiv);
+  resultDiv.innerHTML = '<div style="padding:12px 14px;color:#64748b;font-size:13px;"><i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>Checking payslip — this can take up to a minute...</div>';
 
   const fd = new FormData();
   fd.append('file', file);
   fd.append('password', pwdEl.value);
 
   try {
-    const out = await streamPayslipCheck(fd, prog.update);
-    prog.stop();
-    const d = out.data;
-    const res = { ok: out.status >= 200 && out.status < 300, status: out.status };
+    const res = await fetch('/api/payslip-check', { method: 'POST', headers: authHeaders(), body: fd });
+    const d = await res.json();
     if (!res.ok || d.error) {
       if (d.needs_password) pwdEl.focus();
       if (d.not_payslip) {
         resultDiv.innerHTML = '<div style="padding:14px 16px;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:10px;color:#991b1b;">' +
-          '<div style="font-weight:800;font-size:15px;"><i class="fa-solid fa-file-circle-xmark"></i> Not a payslip' +
-            (d.document_type ? ' <span style="margin-left:6px;background:#fee2e2;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700;text-transform:capitalize;">' + esc(d.document_type) + '</span>' : '') + '</div>' +
+          '<div style="font-weight:800;font-size:15px;"><i class="fa-solid fa-file-circle-xmark"></i> Not a payslip</div>' +
           '<div style="margin-top:6px;font-size:13px;line-height:1.5;">' + esc(d.error) + '</div></div>';
         return;
       }
@@ -4339,7 +4268,6 @@ async function checkPayslip() {
       FAKE:          { bg:'#fef2f2', bd:'#fecaca', fg:'#991b1b', ic:'fa-triangle-exclamation', label:'Fake',          risk:'Very high risk' }
     };
     const theme = themes[d.verdict] || themes.PROBABLY_FAKE;
-    const ai = d.ai;
     const m = d.metadata || {};
     const dash = function(v) { return (v === null || v === undefined || v === '') ? '<span style="color:#94a3b8;">—</span>' : esc(v); };
     function section(title) {
@@ -4363,17 +4291,15 @@ async function checkPayslip() {
     let html = '<div style="padding:16px;background:' + theme.bg + ';border:1px solid ' + theme.bd + ';border-radius:10px;">';
     html += '<div style="font-weight:800;color:' + theme.fg + ';font-size:16px;"><i class="fa-solid ' + theme.ic + '"></i> ' + theme.label +
             ' <span style="font-size:12px;font-weight:700;background:' + theme.bd + ';padding:2px 8px;border-radius:999px;margin-left:4px;">' + theme.risk + '</span>' +
-            (ai ? ' <span style="font-size:12px;font-weight:600;opacity:.8;">· AI confidence ' + esc(ai.confidence) + '</span>' : '') + '</div>';
-    if (ai && ai.summary) html += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + esc(ai.summary) + '</div>';
+            (d.confidence ? ' <span style="font-size:12px;font-weight:600;opacity:.8;">· Confidence ' + esc(d.confidence) + '</span>' : '') + '</div>';
+    if (d.summary) html += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + esc(d.summary) + '</div>';
 
     // Unlocked / re-saved payslip: explain why it needs review and how to clear it
     if (d.unlocked) {
-      const u = d.unlocked;
-      const how = u.printed ? 'printed to PDF (' + esc(u.tool) + ')' : u.tool ? 're-saved with <b>' + esc(u.tool) + '</b>' : 're-saved';
       const net = (d.payslips && d.payslips[0] && d.payslips[0].net_pay) ? fmt(d.payslips[0].net_pay) : 'the net pay';
       html += '<div style="margin-top:12px;padding:12px 14px;background:#fff;border:1px solid #bfdbfe;border-left:4px solid #2563eb;border-radius:8px;font-size:13px;color:#1e293b;line-height:1.55;">' +
         '<div style="font-weight:800;color:#1e40af;margin-bottom:4px;"><i class="fa-solid fa-lock-open"></i> Why this needs review</div>' +
-        'This PDF was ' + how + (u.filename_hint ? ' and its file name says it was unlocked' : '') + '. Removing a password this way erases the original file details — which payroll software created it and when — so the file itself can\'t be verified. ' +
+        'This PDF was unlocked or re-saved. That erases the original file details — which payroll software created it and when — so the file itself can\'t be verified. ' +
         (!d.figures_checked ? 'The salary figures were not checked either — see below.' : d.verdict === 'NEEDS_REVIEW' ? 'The salary figures, PF/TDS rules and attendance were still checked and look fine.' : 'Other problems were also found — see the checks below.') +
         '<div style="font-weight:700;margin-top:8px;">To clear it:</div>' +
         '<ol style="margin:4px 0 0 18px;padding:0;">' +
@@ -4382,18 +4308,15 @@ async function checkPayslip() {
           '<li>Verify the UAN on EPFO (button below).</li>' +
         '</ol></div>';
     }
-    // AI busy / scanned PDF: say plainly what wasn't checked, and offer a retry when a retry can help
-    if (d.ai_error || !d.figures_checked) {
-      const retry = d.ai_busy ? '<button type="button" class="btn btn-blue" onclick="checkPayslip()" style="margin-top:10px;max-width:160px;"><i class="fa-solid fa-rotate-right btn-icon"></i> Try again</button>' : '';
-      const why = d.ai_busy ? 'The AI is busy right now — this usually clears in a minute.' : d.ai_error ? 'The AI is not set up correctly — tell the admin to check the Gemini key.' : 'The figures could not be read from this PDF (it may be a scan or photo). Ask for the original PDF.';
+    // Scanned PDF: say plainly that the salary figures weren't checked
+    if (!d.figures_checked) {
       html += '<div style="margin-top:12px;padding:12px 14px;background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;border-radius:8px;font-size:13px;color:#92400e;line-height:1.55;">' +
-        '<div style="font-weight:800;"><i class="fa-solid fa-triangle-exclamation"></i> ' + (d.figures_checked ? 'AI review not completed' : 'Salary figures NOT checked') + '</div>' +
-        why + (d.figures_checked ? ' The salary figures were checked by rules.' : ' Do not approve on this result — match the net pay with the salary credit in the bank statement.') +
-        (d.ai_error ? '<div style="margin-top:4px;font-size:11.5px;opacity:.8;">' + esc(d.ai_error) + '</div>' : '') + retry + '</div>';
+        '<div style="font-weight:800;"><i class="fa-solid fa-triangle-exclamation"></i> Salary figures NOT checked</div>' +
+        'The figures could not be read from this PDF (it may be a scan or photo). Ask for the original PDF. Do not approve on this result — match the net pay with the salary credit in the bank statement.</div>';
     }
 
-    if (ai && ai.red_flags && ai.red_flags.length) html += section('Red Flags') + list(ai.red_flags, 'fa-flag', '#dc2626');
-    if (ai && ai.positives && ai.positives.length) html += section('Looks Fine') + list(ai.positives, 'fa-check', '#16a34a');
+    if (d.red_flags && d.red_flags.length) html += section('Red Flags') + list(d.red_flags, 'fa-flag', '#dc2626');
+    if (d.looks_fine && d.looks_fine.length) html += section('Looks Fine') + list(d.looks_fine, 'fa-check', '#16a34a');
 
     html += section('Checks');
     html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
@@ -4462,19 +4385,27 @@ async function checkPayslip() {
     html += row('Password protected', m.encrypted ? 'Yes' : 'No');
     html += row('Times saved', dash(m.saves));
     html += row('Fonts', dash((m.fonts || []).join(', ')));
-    html += row('File size', dash(m.size_kb + ' KB'));
+    html += row('File size', dash(m.size_kb ? m.size_kb + ' KB' : null));
     html += '</table>';
 
     html += '</div>';
     resultDiv.innerHTML = html;
   } catch (e) {
-    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Error: ' + esc(e.message) + '</div>';
+    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Payslip check is not available right now. Please try again later.</div>';
   } finally {
-    prog.stop();
     btn.disabled = false;
     btn.innerHTML = '<i class="fa-solid fa-magnifying-glass btn-icon"></i> Check Payslip';
   }
 }
+
+</script>
+
+<script src="https://unpkg.com/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+<script src="https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+<script src="https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+
+<script>
 
 // Open Employment Verification with the payslip's UAN filled in (Cashfree call is paid — user clicks Verify)
 function verifyPayslipUan(uan) {
@@ -4486,12 +4417,12 @@ function verifyPayslipUan(uan) {
 }
 </script>
 
-<script src="https://unpkg.com/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <script src="https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
 <script src="https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 
 <script>
+
 // ════════════ Liveness Check ════════════
 const LIVENESS_LINK = 'https://goodskill-location-verfiy.netlify.app/';
 document.getElementById('lv-link').value = LIVENESS_LINK;

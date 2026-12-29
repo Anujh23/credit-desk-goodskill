@@ -1,8 +1,8 @@
-"""Local rules for Domain Verification, run BEFORE the paid Harbor call.
+"""Local rules for Domain Verification, run BEFORE the paid API call.
 
-check_domain(email, company) returns None (no rule hit: go to Harbor) or a dict:
-    level   "reject" -> show a red result and skip Harbor (no ₹2 charge)
-            "review" -> still call Harbor, show an amber warning, never Authentic
+check_domain(email, company) returns None (no rule hit: call the API) or a dict:
+    level   "reject" -> show a red result and skip the paid API call
+            "review" -> still call the API, show an amber warning, never Authentic
     rule    "disposable" | "generic" (reject)
             | "staffing" | "watch_employer" | "free_list" | "staffing_keyword" (review)
     title   short label for the verdict header
@@ -179,7 +179,7 @@ def check_domain(email: str, company: str = ""):
                 "reason": f"Anyone can open an account on {hit}, so this is not a company email "
                           "and does not prove employment. Ask for the official work email."}
 
-    # Warnings only from here on (amber, Harbor still called)
+    # Warnings only from here on (amber, API still called)
     found = _match(domain, company, _STAFFING)
     if found:
         firm, how = found
